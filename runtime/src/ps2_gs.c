@@ -5093,6 +5093,33 @@ int ps2_gs_selftest(void) {
         gs_qn=0;
     }
     {
+        /* PACKED Q latch: ST latches its Q for the next RGBAQ, and every
+         * GIFtag with NLOOP > 0 resets the latch to 1.0 (EE User's Manual
+         * 7.2.2). AC4's large map sprite sends RGBAQ before ST with S,T in
+         * 0..1; a Q carried over from the 3D packets before it tiled the map
+         * texture tens of thousands of times. */
+        extern u32 ps2_gif_transfer_eop(const ps2_reg128 *,u32);
+        ps2_reg128 p[2] = {0};
+        u32 qbits;
+        ps2_gs_write_reg(GS_PRIM,PRIM_TRISTRIP);
+        p[0].ud[0]=0x0001ull | (1ull<<60); p[0].ud[1]=0x2;          /* nloop 1, ST */
+        p[1].uw[2]=0x37B1E7B3u;                                      /* Q = 2.12e-5 */
+        ps2_gif_transfer_eop(p,2);
+        p[0].ud[0]=0x8001ull | (1ull<<60); p[0].ud[1]=0x1;          /* RGBAQ only */
+        memset(&p[1],0,sizeof p[1]); p[1].uw[0]=0x60; p[1].uw[1]=0x80;
+        ps2_gif_transfer_eop(p,2);
+        memcpy(&qbits,&gs_q,4);
+        gs_expect("packed RGBAQ after a new tag gets Q = 1.0",qbits,0x3F800000u);
+        {   ps2_reg128 r[3] = {0};
+            r[0].ud[0]=0x8001ull | (2ull<<60); r[0].ud[1]=0x2 | (0x1 << 4);  /* ST, RGBAQ */
+            r[1].uw[2]=0x3E800000u;                                       /* Q = 0.25 */
+            ps2_gif_transfer_eop(r,3);
+            memcpy(&qbits,&gs_q,4);
+            gs_expect("packed RGBAQ takes Q from ST in its own tag",qbits,0x3E800000u);
+        }
+        gs_qn=0;
+    }
+    {
         /* Compare full VRAM and upload progress after every chunk, including
          * odd origins/widths, row/page crossings, partial streams and clipping
          * beyond VRAM. The reference remains the original per-qword path. */
