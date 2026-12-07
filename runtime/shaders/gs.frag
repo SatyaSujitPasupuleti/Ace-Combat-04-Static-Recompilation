@@ -3,6 +3,7 @@ layout(location = 0) in vec4 v_color;
 layout(location = 1) in vec3 v_stq;
 layout(location = 2) in float v_fog;
 layout(location = 3) flat in uint v_round_uv;
+layout(location = 4) flat in vec4 v_uvb;
 
 layout(location = 0, index = 0) out vec4 out_color;
 layout(location = 0, index = 1) out vec4 out_blend;
@@ -24,6 +25,7 @@ layout(push_constant) uniform PC {
 } pc;
 
 const uint RUV_SPRITE = 1u << 29;
+const uint RUV_CLAMP  = 1u << 30;
 
 float gs_wrap(float t, uint mode, float lo, float hi, float size, bool own) {
     if (mode == 0u) return own ? mod(t, max(size, 1.0)) : t;
@@ -194,6 +196,10 @@ void main() {
             tc.y = sprite_round(tc.y, (ruv >> 2) & 3u,
                 int((ruv >> 16) & 4095u) - 2048, pix.y);
         }
+        // Keep an upscaled sprite's samples between its outermost native
+        // samples, so its edges never filter in texels from beyond it.
+        if (!point && (v_round_uv & RUV_CLAMP) != 0u)
+            tc = clamp(tc, v_uvb.xz, v_uvb.yw);
         if (!point && (f & (1u << 25)) != 0u) tc -= 0.5;
         vec2 unwrapped_tc = tc;
         bool own = any(notEqual(pc.img_size, pc.tex_size));

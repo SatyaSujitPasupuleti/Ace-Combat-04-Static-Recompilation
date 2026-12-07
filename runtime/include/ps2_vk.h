@@ -13,9 +13,13 @@ typedef struct ps2_vk_vertex {
     float s, t, q;
     float fog;
     u32 round_uv;
+    /* With PS2_VK_RUV_CLAMP: texel-space bounds (s lo, s hi, t lo, t hi)
+     * the fragment shader clamps a sprite's sample coordinate to. */
+    float uvb[4];
 } ps2_vk_vertex;
 
 #define PS2_VK_RUV_SPRITE (1u << 29)
+#define PS2_VK_RUV_CLAMP  (1u << 30)
 
 typedef struct ps2_vk_state {
     u32 fb_w, fb_h;
