@@ -7,6 +7,7 @@
 #include "ps2_ui.h"
 
 #include <math.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -909,7 +910,7 @@ static VkPipeline get_pipeline_ex(u32 topology, u32 blend, u32 depth, u32 mesh, 
             | ((u64)(mesh & 3u) << 48) | ((u64)(cull & 1u) << 50);
     VkPipelineShaderStageCreateInfo stages[2];
     VkVertexInputBindingDescription bind;
-    VkVertexInputAttributeDescription attrs[5];
+    VkVertexInputAttributeDescription attrs[6];
     VkPipelineVertexInputStateCreateInfo vin;
     VkPipelineInputAssemblyStateCreateInfo ia;
     VkPipelineViewportStateCreateInfo vp;
@@ -956,12 +957,15 @@ static VkPipeline get_pipeline_ex(u32 topology, u32 blend, u32 depth, u32 mesh, 
     attrs[3].format = VK_FORMAT_R32_SFLOAT; attrs[3].offset = 40;
     attrs[4].location = 4; attrs[4].binding = 0;
     attrs[4].format = VK_FORMAT_R32_UINT; attrs[4].offset = 44;
+    attrs[5].location = 5; attrs[5].binding = 0;
+    attrs[5].format = VK_FORMAT_R32G32B32A32_SFLOAT;
+    attrs[5].offset = (u32)offsetof(ps2_vk_vertex, uvb);
 
     memset(&vin, 0, sizeof(vin));
     vin.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
     vin.vertexBindingDescriptionCount = 1;
     vin.pVertexBindingDescriptions = &bind;
-    vin.vertexAttributeDescriptionCount = 5;
+    vin.vertexAttributeDescriptionCount = 6;
     vin.pVertexAttributeDescriptions = attrs;
     if (mesh) {
         if (!mesh_vs || ((mesh & 2u) && !mesh_fs)) return VK_NULL_HANDLE;
@@ -3125,31 +3129,110 @@ static void native_pass(VkCommandBuffer cmd, vk_frame *fr, const vk_draw *d) {
     }
 }
 
+/* Above 1x, a bilinear sprite's outer sub-pixels sample texture coordinates
+ * beyond those of its outermost native pixel centres. The bilinear footprint
+ * then reaches texels the sprite never shows at 1x: with REPEAT wrapping, the
+ * opposite edge of a font or UI page, which shows as a thin seam line along
+ * the sprite. Give each sprite the coordinates of its first and last native
+ * pixel centres; gs.frag clamps to them. Inside that range the game's own
+ * mapping is kept exactly, so tiled and scrolling patterns keep their scale.
+ * Only the scaled paths call this; PS2_SPRITE_CLAMP=0 disables it. */
+static int sprite_clamp_on = -1;
+static int sprite_clamp_ok(const vk_draw *d) {
+    if (sprite_clamp_on < 0) {
+        const char *e = getenv("PS2_SPRITE_CLAMP");
+        sprite_clamp_on = !(e && *e == '0');
+    }
+    /* Point sampling (bit 19) has its own rounding; RG shuffles (bit 24)
+     * and render-target sources keep their exact texel mapping. */
+    return sprite_clamp_on && d->tex != 0xFFFF && !d->tex_rt
+        && !(d->frag_flags & ((1u << 19) | (1u << 24)));
+}
+
+/* Coordinate at the native pixel centre half a pixel inside each end of a
+ * span, in the texel units gs.frag samples with (FST texels, or STQ scaled
+ * by the texture size; q is constant across a sprite). */
+static void sprite_span(float p0, float p1, float c0, float c1, float scale,
+                        float *lo, float *hi) {
+    float a, b;
+    if (p1 - p0 >= 1.0f) {
+        float half = 0.5f * (c1 - c0) / (p1 - p0);
+        a = (c0 + half) * scale;
+        b = (c1 - half) * scale;
+    } else {
+        a = b = 0.5f * (c0 + c1) * scale;
+    }
+    *lo = a < b ? a : b;
+    *hi = a < b ? b : a;
+}
+
+static void clamp_sprite_tri(ps2_vk_vertex *o, const vk_draw *d) {
+    float x0 = o[0].x, x1 = o[0].x, s0 = o[0].s, s1 = o[0].s;
+    float y0 = o[0].y, y1 = o[0].y, t0 = o[0].t, t1 = o[0].t;
+    float su = 1.0f, sv = 1.0f, b[4];
+    for (int j = 1; j < 3; j++) {
+        if (o[j].x < x0) { x0 = o[j].x; s0 = o[j].s; }
+        if (o[j].x > x1) { x1 = o[j].x; s1 = o[j].s; }
+        if (o[j].y < y0) { y0 = o[j].y; t0 = o[j].t; }
+        if (o[j].y > y1) { y1 = o[j].y; t1 = o[j].t; }
+    }
+    if (!(d->frag_flags & (1u << 2))) {     /* STQ: tc = st / q * size */
+        float q = o[0].q;
+        if (!(q > 0.0f) || !(d->tex_w > 0.0f) || !(d->tex_h > 0.0f)) return;
+        su = d->tex_w / q;
+        sv = d->tex_h / q;
+    }
+    sprite_span(x0, x1, s0, s1, su, &b[0], &b[1]);
+    sprite_span(y0, y1, t0, t1, sv, &b[2], &b[3]);
+    for (int j = 0; j < 3; j++) {
+        memcpy(o[j].uvb, b, sizeof b);
+        o[j].round_uv |= PS2_VK_RUV_CLAMP;
+    }
+}
+
+/* Snap one sprite triangle's rows to whole output pixels and clamp its
+ * coordinates. v is the cached source copy; out is the frame's mapped upload
+ * buffer, which is write-combined: it is only ever written here, never read
+ * back, since CPU reads from it are very slow and screens such as the
+ * briefing map draw thousands of sprites. */
+static void fix_sprite_tri(const ps2_vk_vertex *v, ps2_vk_vertex *out,
+                           const vk_draw *d) {
+    ps2_vk_vertex t[3];
+    float y0, y1, t0, t1, p0, p1, dt;
+    int changed = 0;
+    memcpy(t, v, sizeof t);
+    y0 = y1 = v[0].y;
+    t0 = t1 = v[0].t;
+    for (int j = 1; j < 3; j++) {
+        if (v[j].y < y0) { y0 = v[j].y; t0 = v[j].t; }
+        if (v[j].y > y1) { y1 = v[j].y; t1 = v[j].t; }
+    }
+    p0 = ceilf(y0 - 0.5f);
+    p1 = ceilf(y1 - 0.5f);
+    if (y1 > y0 && p1 > p0 && (p0 != y0 || p1 != y1)) {   /* else identity */
+        dt = (t1 - t0) / (y1 - y0);
+        for (int j = 0; j < 3; j++) {
+            int top = v[j].y == y0;
+            t[j].y = top ? p0 : p1;
+            t[j].t = top ? t0 + (p0 - y0) * dt : t1 + (p1 - y1) * dt;
+        }
+        changed = 1;
+    }
+    if (sprite_clamp_ok(d)) {
+        clamp_sprite_tri(t, d);
+        changed = 1;
+    }
+    if (changed) memcpy(out, t, sizeof t);
+}
+
 static void snap_sprite_rows(ps2_vk_vertex *out) {
     for (u32 i = 0; i < rep_ndraws; i++) {
         const vk_draw *d = &rep_draws[i];
         if (d->topology != PS2_VK_TRIANGLES || d->native == PS2_VK_NATIVE_MESH) continue;
         if (d->first > rep_nverts || d->count > rep_nverts - d->first) continue;
-        for (u32 k = d->first; k + 3u <= d->first + d->count; k += 3u) {
-            const ps2_vk_vertex *v = &rep_verts[k];
-            float y0, y1, t0, t1, p0, p1, dt;
-            if (!(v[0].round_uv & PS2_VK_RUV_SPRITE)) continue;
-            y0 = y1 = v[0].y;
-            t0 = t1 = v[0].t;
-            for (int j = 1; j < 3; j++) {
-                if (v[j].y < y0) { y0 = v[j].y; t0 = v[j].t; }
-                if (v[j].y > y1) { y1 = v[j].y; t1 = v[j].t; }
-            }
-            p0 = ceilf(y0 - 0.5f);
-            p1 = ceilf(y1 - 0.5f);
-            if (!(y1 > y0) || !(p1 > p0)) continue;
-            dt = (t1 - t0) / (y1 - y0);
-            for (int j = 0; j < 3; j++) {
-                int top = v[j].y == y0;
-                out[k + j].y = top ? p0 : p1;
-                out[k + j].t = top ? t0 + (p0 - y0) * dt : t1 + (p1 - y1) * dt;
-            }
-        }
+        for (u32 k = d->first; k + 3u <= d->first + d->count; k += 3u)
+            if (rep_verts[k].round_uv & PS2_VK_RUV_SPRITE)
+                fix_sprite_tri(&rep_verts[k], &out[k], d);
     }
 }
 
@@ -3446,7 +3529,7 @@ static void ov_add(const vk_draw *d) {
             v->x = p[0]; v->y = p[1]; v->z = p[2];
             v->r = (float)c[0]; v->g = (float)c[1]; v->b = (float)c[2]; v->a = (float)c[3];
             v->s = uv[0]; v->t = uv[1]; v->q = uv[2]; v->fog = uv[3];
-            v->round_uv = (u32)nrm[0];
+            v->round_uv = (u32)nrm[0] & ~PS2_VK_RUV_CLAMP;
         }
         l->d[l->nd].native = PS2_VK_NATIVE_2D;
         l->d[l->nd].mcull = 0;
@@ -3605,26 +3688,9 @@ static void ov_compose(VkCommandBuffer cmd, vk_frame *fr) {
         for (u32 i = 0; i < r->nd; i++) {
             const vk_draw *d = &r->d[i];
             if (d->topology != PS2_VK_TRIANGLES) continue;
-            for (u32 j = d->first; j + 3u <= d->first + d->count; j += 3u) {
-                const ps2_vk_vertex *v = &r->v[j];
-                float y0, y1, t0, t1, p0, p1, dt;
-                if (!(v[0].round_uv & PS2_VK_RUV_SPRITE)) continue;
-                y0 = y1 = v[0].y;
-                t0 = t1 = v[0].t;
-                for (int m = 1; m < 3; m++) {
-                    if (v[m].y < y0) { y0 = v[m].y; t0 = v[m].t; }
-                    if (v[m].y > y1) { y1 = v[m].y; t1 = v[m].t; }
-                }
-                p0 = ceilf(y0 - 0.5f);
-                p1 = ceilf(y1 - 0.5f);
-                if (!(y1 > y0) || !(p1 > p0)) continue;
-                dt = (t1 - t0) / (y1 - y0);
-                for (int m = 0; m < 3; m++) {
-                    int top = v[m].y == y0;
-                    out[j + m].y = top ? p0 : p1;
-                    out[j + m].t = top ? t0 + (p0 - y0) * dt : t1 + (p1 - y1) * dt;
-                }
-            }
+            for (u32 j = d->first; j + 3u <= d->first + d->count; j += 3u)
+                if (r->v[j].round_uv & PS2_VK_RUV_SPRITE)
+                    fix_sprite_tri(&r->v[j], &out[j], d);
         }
     }
     k = ov_k;

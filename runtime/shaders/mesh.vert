@@ -9,6 +9,7 @@ layout(location = 0) out vec4 v_color;
 layout(location = 1) out vec3 v_stq;
 layout(location = 2) out float v_fog;
 layout(location = 3) flat out uint v_round_uv;
+layout(location = 4) flat out vec4 v_uvb;   // gs.frag sprite clamp: unused here
 
 out gl_PerVertex {
     vec4 gl_Position;
@@ -64,6 +65,7 @@ void main() {
     float fog = clamp(k.fog0 + w * k.fog1, 0.0, 255.0);
     v_fog = fog / 255.0;
     v_round_uv = 0u;
+    v_uvb = vec4(0.0);
     gl_PointSize = pc.point_size;
 
     if (k.prog == 5u) {
@@ -73,7 +75,7 @@ void main() {
         v_stq = in_uv.xyz;
         v_color = vec4(in_col) / 128.0;
         v_fog = in_uv.w;
-        v_round_uv = uint(in_nrm.x);
+        v_round_uv = uint(in_nrm.x) & ~(1u << 30);   // never the sprite clamp
         return;
     }
 
