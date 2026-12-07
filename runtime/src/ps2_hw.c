@@ -218,7 +218,13 @@ u32 ps2_intc_pending(void) {
     return intc_stat & intc_mask & ~0x0Cu;
 }
 
-static u32 gif_q_latch;
+/* PACKED mode: an ST write latches its Q, and the next RGBAQ write sends it
+ * to the GS. Reading a GIFtag with NLOOP > 0 resets the latch to 1.0 (EE
+ * User's Manual 7.2.2), so an RGBAQ that comes before any ST in a packet gets
+ * Q = 1.0, not a Q left over from an earlier packet. AC4's map sprite sends
+ * RGBAQ first and relies on this. */
+#define GIF_Q_ONE 0x3F800000u
+static u32 gif_q_latch = GIF_Q_ONE;
 
 extern int ps2_gif_path;
 
@@ -388,6 +394,7 @@ static void gif_feed(const ps2_reg128 *q) {
         gif.n = 0;
         gif.r = 0;
         gif.active = gif.nloop != 0;
+        if (gif.active) gif_q_latch = GIF_Q_ONE;
         return;
     }
 

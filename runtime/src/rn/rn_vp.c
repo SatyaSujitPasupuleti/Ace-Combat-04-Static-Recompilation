@@ -152,7 +152,7 @@ static int prog_matches(vp_prog *p, const u8 *micro, u32 micro_size) {
 }
 
 static void pkt_submit_range(u32 i, u32 end) {
-    u32 q_latch = 0;
+    u32 q_latch = 0x3F800000u;      /* 1.0; see gif_q_latch in ps2_hw.c */
     while (i < end) {
         u64 lo = (u64)pkt_lo[i][0] | ((u64)pkt_lo[i][1] << 32);
         u64 hi = (u64)pkt_hi[i][0] | ((u64)pkt_hi[i][1] << 32);
@@ -162,6 +162,7 @@ static void pkt_submit_range(u32 i, u32 end) {
         int eop = (int)((lo >> 15) & 1u);
         if (!nreg) nreg = 16u;
         i++;
+        if (nloop) q_latch = 0x3F800000u;   /* a tag resets the latch to 1.0 */
         if (flg != 0u) {
             ps2_log("rn: native packet with GIFtag FLG %u; not submitted", flg);
             return;
