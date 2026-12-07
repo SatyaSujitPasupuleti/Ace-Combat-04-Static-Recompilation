@@ -4005,7 +4005,8 @@ static void render_list(VkCommandBuffer cmd, vk_frame *fr) {
         if (trace_frame && stat_frames == trace_frame) {
             float x0 = 1e9f, x1 = -1e9f, y0 = 1e9f, y1 = -1e9f;
             float vr = 0.0f, vg = 0.0f, vb = 0.0f, va = 0.0f;
-            u32 k;
+            float s0 = 1e9f, s1 = -1e9f, t0 = 1e9f, t1 = -1e9f, q0 = 0.0f;
+            u32 k, ruv = 0;
             if (rep_verts && d->count && d->native != PS2_VK_NATIVE_MESH) {
                 for (k = 0; k < d->count; k++) {
                     const ps2_vk_vertex *v = &rep_verts[d->first + k];
@@ -4013,7 +4014,12 @@ static void render_list(VkCommandBuffer cmd, vk_frame *fr) {
                     if (v->x > x1) x1 = v->x;
                     if (v->y < y0) y0 = v->y;
                     if (v->y > y1) y1 = v->y;
+                    if (v->s < s0) s0 = v->s;
+                    if (v->s > s1) s1 = v->s;
+                    if (v->t < t0) t0 = v->t;
+                    if (v->t > t1) t1 = v->t;
                 }
+                q0 = rep_verts[d->first].q; ruv = rep_verts[d->first].round_uv;
                 vr = rep_verts[d->first].r; vg = rep_verts[d->first].g;
                 vb = rep_verts[d->first].b; va = rep_verts[d->first].a;
             }
@@ -4027,6 +4033,10 @@ static void render_list(VkCommandBuffer cmd, vk_frame *fr) {
                         : (d->tex_rt && set == rts[d->tex_rt - 1].set ? "RT"
                                                                       : "tex"),
                     d->topology, d->frag_flags, d->wrap, d->tex_rt, zrt, dkey);
+            if (d->tex != 0xFFFF)
+                ps2_log("      st s[%.3f..%.3f] t[%.3f..%.3f] q=%.4f tex %.0fx%.0f ruv=%08X ov=%u",
+                        s0, s1, t0, t1, q0, d->tex_w, d->tex_h, ruv,
+                        ov_on > 0 && ov_eligible ? (unsigned)ov_eligible[i] : 0u);
         }
         if (d->native == PS2_VK_NATIVE_MESH) {
             VkDeviceSize zero = 0;
@@ -5705,16 +5715,19 @@ int ps2_vk_present(u32 disp_x, u32 disp_y, u32 disp_w, u32 disp_h, u32 rt) {
     {
         static long shot_every = -1, shot_slots;
         static const char *shot_dir;
-        static u64 shot_calls;
+        static u64 shot_calls, shot_from;
         if (shot_every < 0) {
             const char *e = getenv("PS2_SHOT_EVERY");
             shot_every = e ? strtol(e, NULL, 0) : 0;
+            e = getenv("PS2_SHOT_FROM");        /* first field to shoot */
+            shot_from = e ? strtoull(e, NULL, 0) : 0;
             e = getenv("PS2_SHOT_SLOTS");
             shot_slots = e ? strtol(e, NULL, 0) : 0;
             shot_dir = getenv("PS2_SHOT_DIR");
             if (!shot_dir || !*shot_dir) shot_dir = "out";
         }
-        if (shot_every > 0 && (shot_calls % (u64)shot_every) == 0) {
+        if (shot_every > 0 && shot_calls >= shot_from
+            && ((shot_calls - shot_from) % (u64)shot_every) == 0) {
             char nm[1024];
             u64 number = shot_slots > 0
                        ? (shot_calls / (u64)shot_every) % (u64)shot_slots : shot_calls;
